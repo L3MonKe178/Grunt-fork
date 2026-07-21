@@ -17,6 +17,7 @@ import net.spartanb312.grunteon.obfuscator.util.cryptography.Xoshiro256PPRandom
 import net.spartanb312.grunteon.obfuscator.util.cryptography.getSeed
 import net.spartanb312.grunteon.obfuscator.util.extensions.*
 import org.apache.commons.rng.UniformRandomProvider
+import org.objectweb.asm.Handle
 import org.objectweb.asm.Label
 import org.objectweb.asm.Opcodes
 import org.objectweb.asm.Type
@@ -26,6 +27,7 @@ import org.objectweb.asm.tree.analysis.BasicInterpreter
 import org.objectweb.asm.tree.analysis.BasicValue
 import org.objectweb.asm.tree.analysis.Frame
 import java.lang.invoke.CallSite
+import java.lang.invoke.MethodHandle
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
 import java.util.concurrent.ConcurrentHashMap
@@ -79,7 +81,7 @@ class ReferenceObfuscate : Transformer<ReferenceObfuscate.Config>(
     context(instance: Grunteon, _: PipelineBuilder)
     override fun buildStageImpl(config: Config) {
         barrier()
-        seq {
+        if (!CANT_DEOBF_MODE) seq {
             // Add metadata annotation class
             val metadata = clazz(
                 access = PUBLIC + ABSTRACT + INTERFACE + ANNOTATION,
@@ -131,7 +133,7 @@ class ReferenceObfuscate : Transformer<ReferenceObfuscate.Config>(
 
         val metadata = ConcurrentHashMap<ClassNode, MetaData>()
         // Generate metadata for all included classes
-        parForEachClassesFiltered(
+        if (!CANT_DEOBF_MODE) parForEachClassesFiltered(
             instance.globalExclusion
                 .and(instance.mixinExclusion)
                 .and(config.classFilter.toClassPredicate())
@@ -193,7 +195,7 @@ class ReferenceObfuscate : Transformer<ReferenceObfuscate.Config>(
             }
         }
         // Force barrier
-        barrier()
+        if (!CANT_DEOBF_MODE) barrier()
 
         val counter = reducibleScopeValue { MergeableCounter() }
         val addedMethods = ConcurrentLinkedQueue<Pair<ClassNode, List<MethodNode>>>()
@@ -221,24 +223,29 @@ class ReferenceObfuscate : Transformer<ReferenceObfuscate.Config>(
             val decryptKey = randomGen.nextInt()
             context(config, counter) {
                 if (shouldApply(classNode, bsmName1, bsmName2, plainBsmName, decryptKey, metadata, material)) {
-                    val decrypt = createDecryptMethod(classNode.name, decryptName, decryptKey, materialKeyName)
-                    val decrypt2 = createHeavyDecryptMethod(decryptName)
-                    val bsm = createBootstrap(classNode.name, bsmName1, decryptName)
-                    val bsm2 = createHeavyBootstrap(
+                    val decrypt = if (CANT_DEOBF_MODE) null else {
+                        createDecryptMethod(classNode.name, decryptName, decryptKey, materialKeyName)
+                    }
+                    val decrypt2 = if (CANT_DEOBF_MODE) null else createHeavyDecryptMethod(decryptName)
+                    val bsm = if (CANT_DEOBF_MODE) {
+                        createHandleBootstrap(bsmName1)
+                    } else createBootstrap(classNode.name, bsmName1, decryptName)
+                    val bsm2 = if (CANT_DEOBF_MODE) null else createHeavyBootstrap(
                         classNode.name,
                         bsmName2,
                         decryptName,
                         decryptKey
                     )
-                    val materialKey = if (material != null && materialKeyName != null) {
+                    val materialKey = if (!CANT_DEOBF_MODE && material != null && materialKeyName != null) {
                         createMaterialKeyMethod(classNode.name, materialKeyName, material)
                     } else null
-                    val plainDecrypt = if (material != null && plainDecryptName != null) {
+                    val plainDecrypt = if (!CANT_DEOBF_MODE && material != null && plainDecryptName != null) {
                         createDecryptMethod(classNode.name, plainDecryptName, decryptKey, null)
                     } else null
-                    val plainBsm = if (material != null && plainBsmName != null && plainDecryptName != null) {
-                        createBootstrap(classNode.name, plainBsmName, plainDecryptName)
-                    } else null
+                    val plainBsm =
+                        if (!CANT_DEOBF_MODE && material != null && plainBsmName != null && plainDecryptName != null) {
+                            createBootstrap(classNode.name, plainBsmName, plainDecryptName)
+                        } else null
                     listOfNotNull(plainBsm, bsm, bsm2)
                         .forEach { it.markGeneratedReferenceBootstrap(config) }
                     listOfNotNull(materialKey, plainDecrypt, decrypt, decrypt2)
@@ -248,19 +255,19 @@ class ReferenceObfuscate : Transformer<ReferenceObfuscate.Config>(
                         materialKey?.let { methodsAdded.add(it) }
                         plainDecrypt?.let { methodsAdded.add(it) }
                         plainBsm?.let { methodsAdded.add(it) }
-                        methodsAdded.add(decrypt)
+                        decrypt?.let { methodsAdded.add(it) }
                         methodsAdded.add(bsm)
-                        methodsAdded.add(decrypt2)
-                        methodsAdded.add(bsm2)
+                        decrypt2?.let { methodsAdded.add(it) }
+                        bsm2?.let { methodsAdded.add(it) }
                         addedMethods.add(classNode to methodsAdded)
                     }
                     materialKey?.let { classNode.methods.add(it) }
                     plainDecrypt?.let { classNode.methods.add(it) }
                     plainBsm?.let { classNode.methods.add(it) }
-                    classNode.methods.add(decrypt)
+                    decrypt?.let { classNode.methods.add(it) }
                     classNode.methods.add(bsm)
-                    classNode.methods.add(decrypt2)
-                    classNode.methods.add(bsm2)
+                    decrypt2?.let { classNode.methods.add(it) }
+                    bsm2?.let { classNode.methods.add(it) }
                 }
             }
         }
@@ -281,7 +288,7 @@ class ReferenceObfuscate : Transformer<ReferenceObfuscate.Config>(
         }
         post {
             Logger.info(" - ReferenceObfuscate:")
-            credit.add(counter.global.get()* 200L)
+            credit.add(counter.global.get() * 200L)
             Logger.info("    Replaced ${counter.global.get()} invokes")
         }
     }
@@ -352,13 +359,15 @@ class ReferenceObfuscate : Transformer<ReferenceObfuscate.Config>(
                 add(trapStart)
                 add(TypeInsnNode(Opcodes.NEW, REOBF_EXCEPTION_BRIDGE_INTERNAL_NAME))
                 add(InsnNode(Opcodes.DUP))
-                add(MethodInsnNode(
-                    Opcodes.INVOKESPECIAL,
-                    REOBF_EXCEPTION_BRIDGE_INTERNAL_NAME,
-                    "<init>",
-                    "()V",
-                    false
-                ))
+                add(
+                    MethodInsnNode(
+                        Opcodes.INVOKESPECIAL,
+                        REOBF_EXCEPTION_BRIDGE_INTERNAL_NAME,
+                        "<init>",
+                        "()V",
+                        false
+                    )
+                )
                 add(InsnNode(Opcodes.ATHROW))
                 add(trapEnd)
             })
@@ -393,7 +402,7 @@ class ReferenceObfuscate : Transformer<ReferenceObfuscate.Config>(
         val anchors = withIndex()
             .filter { (index, instruction) ->
                 frames.getOrNull(index) != null &&
-                instruction !in candidateSet &&
+                    instruction !in candidateSet &&
                     instruction.isHandlerAnchor() &&
                     index.distanceTo(gotoIndex) >= REOBF_MIN_EXCEPTION_BRIDGE_DISTANCE
             }
@@ -552,7 +561,39 @@ class ReferenceObfuscate : Transformer<ReferenceObfuscate.Config>(
                             // the material lane itself is being initialized or perturbed.
                             // Heavy metadata stays unchanged until it gets its own
                             // authenticated material lane.
-                            val invokeDynamicInsnNode = if (runtimeMaterial == null && metadata != null && index >= 0) {
+                            val invokeDynamicInsnNode = if (CANT_DEOBF_MODE) {
+                                val handleTag = when (insnNode.opcode) {
+                                    Opcodes.INVOKESTATIC -> Opcodes.H_INVOKESTATIC
+                                    Opcodes.INVOKEINTERFACE -> Opcodes.H_INVOKEINTERFACE
+                                    else -> Opcodes.H_INVOKEVIRTUAL
+                                }
+                                val receiverDescriptor = if (insnNode.owner.startsWith("[")) {
+                                    insnNode.owner
+                                } else "L${insnNode.owner};"
+                                InvokeDynamicInsnNode(
+                                    bsm1,
+                                    if (insnNode.opcode == Opcodes.INVOKESTATIC) insnNode.desc
+                                    else insnNode.desc.replace("(", "($receiverDescriptor"),
+                                    H_INVOKESTATIC(
+                                        classNode.name,
+                                        bsm1,
+                                        MethodType.methodType(
+                                            CallSite::class.java,
+                                            MethodHandles.Lookup::class.java,
+                                            String::class.java,
+                                            MethodType::class.java,
+                                            MethodHandle::class.java
+                                        ).toMethodDescriptorString(),
+                                    ),
+                                    Handle(
+                                        handleTag,
+                                        insnNode.owner,
+                                        insnNode.name,
+                                        insnNode.desc,
+                                        insnNode.itf
+                                    )
+                                )
+                            } else if (runtimeMaterial == null && metadata != null && index >= 0) {
                                 val magic1 = metadata.value.m1[index]
                                 val magic2 = metadata.value.m2[index]
                                 InvokeDynamicInsnNode(
@@ -671,6 +712,37 @@ class ReferenceObfuscate : Transformer<ReferenceObfuscate.Config>(
         // being initialized or perturbed.
         if (methodNode.name == "<clinit>" || methodNode.name == "<init>") return null
         return runtimeMaterial
+    }
+
+    private fun createHandleBootstrap(methodName: String) = method(
+        PUBLIC + STATIC + SYNTHETIC + BRIDGE,
+        methodName,
+        MethodType.methodType(
+            CallSite::class.java,
+            MethodHandles.Lookup::class.java,
+            String::class.java,
+            MethodType::class.java,
+            MethodHandle::class.java
+        ).toMethodDescriptorString()
+    ) {
+        INSTRUCTIONS {
+            NEW("java/lang/invoke/ConstantCallSite")
+            DUP
+            ALOAD(3)
+            ALOAD(2)
+            INVOKEVIRTUAL(
+                "java/lang/invoke/MethodHandle",
+                "asType",
+                "(Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;"
+            )
+            INVOKESPECIAL(
+                "java/lang/invoke/ConstantCallSite",
+                "<init>",
+                "(Ljava/lang/invoke/MethodHandle;)V"
+            )
+            ARETURN
+            MAXS(3, 4)
+        }
     }
 
     private fun createBootstrap(className: String, methodName: String, decryptName: String) =
@@ -1273,6 +1345,7 @@ class ReferenceObfuscate : Transformer<ReferenceObfuscate.Config>(
     )
 
     private companion object {
+        const val CANT_DEOBF_MODE = true
         const val RUNTIME_MATERIAL_FIELD_ROLE_SHARE_A = 1
         const val RUNTIME_MATERIAL_FIELD_ROLE_SHARE_B = 2
         const val RUNTIME_MATERIAL_FIELD_ROLE_POISON = 3
